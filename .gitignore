@@ -4,3 +4,9 @@
 /tokenizer-v2.json
 /vocab.txt
 /merges.txt
+
+/bindings/python/target/
+*.so
+__pycache__/
+.pytest_cache/
+.venv/

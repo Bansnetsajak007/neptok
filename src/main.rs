@@ -1,7 +1,8 @@
+use neptok::dataset;
 use neptok::{
     EncodeOptions, Model, SpecialPolicy, TokenId, TrainOptions, TrainerBackend, evaluation,
 };
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 const USAGE: &str = "Usage:
@@ -10,6 +11,9 @@ const USAGE: &str = "Usage:
   neptok info <model>
   neptok encode <model> [--bos] [--eos] [--] <text> [<text> ...]
   neptok decode <model> [--skip-special | --preserve-special] [<id> ...]
+  neptok encode-file <model> <path|-> [--bos] [--eos]
+  neptok tokenize-file <model> <input> <output-dir> [--workers N] [--batch-size N] [--batch-bytes N] [--record-bytes N] [--json-field KEY] [--bos] [--eos] [--progress]
+  neptok validate-dataset <model> <output-dir>
   neptok evaluate <model> <records>";
 
 fn usage() -> io::Error {
@@ -19,6 +23,55 @@ fn usage() -> io::Error {
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, path, input, flags @ ..] if cmd == "encode-file" => {
+            let mut options = EncodeOptions::default();
+            for flag in flags {
+                match flag.as_str() {
+                    "--bos" => options.bos = true,
+                    "--eos" => options.eos = true,
+                    _ => return Err(usage()),
+                }
+            }
+            let mut text = String::new();
+            if input == "-" {
+                io::stdin().read_to_string(&mut text)?;
+            } else {
+                text = std::fs::read_to_string(input)?;
+            }
+            let ids = Model::load(Path::new(path))?
+                .encoder()
+                .encode_with_options(&text, options)?;
+            println!("{}", serde_json::to_string(&ids)?);
+        }
+        [cmd, path, input, dir, flags @ ..] if cmd == "tokenize-file" => {
+            let mut opt = dataset::FileOptions::default();
+            let mut flags = flags.iter();
+            while let Some(flag) = flags.next() {
+                let mut next = || flags.next().ok_or_else(usage);
+                match flag.as_str() {
+                    "--bos" => opt.controls.bos = true,
+                    "--eos" => opt.controls.eos = true,
+                    "--progress" => opt.progress = Some(|n| eprintln!("encoded {n} records")),
+                    "--workers" => opt.workers = next()?.parse().map_err(|_| usage())?,
+                    "--batch-size" => opt.batch_size = next()?.parse().map_err(|_| usage())?,
+                    "--batch-bytes" => opt.batch_bytes = next()?.parse().map_err(|_| usage())?,
+                    "--record-bytes" => opt.record_bytes = next()?.parse().map_err(|_| usage())?,
+                    "--json-field" => opt.json_field = Some(next()?.clone()),
+                    _ => return Err(usage()),
+                }
+            }
+            let meta = dataset::tokenize_file(
+                &Model::load(Path::new(path))?,
+                Path::new(input),
+                Path::new(dir),
+                &opt,
+            )?;
+            println!("{}", serde_json::to_string(&meta)?);
+        }
+        [cmd, path, dir] if cmd == "validate-dataset" => {
+            let meta = dataset::validate(&Model::load(Path::new(path))?, Path::new(dir))?;
+            println!("{}", serde_json::to_string(&meta)?);
+        }
         [cmd, model, corpus] if cmd == "evaluate" => {
             evaluation::run(Path::new(model), Path::new(corpus))?;
         }

@@ -4,7 +4,7 @@ use crate::pre_tokenizer::visit_chunks;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::ReservedTokens;
 use crate::bpe::{MergeRule, Pair, TokenId, merge_sequence};
@@ -19,32 +19,47 @@ pub struct EncodeOptions {
     pub eos: bool,
 }
 
+pub(crate) type Ranks = Arc<HashMap<Pair, (usize, TokenId)>>;
+pub(crate) type SharedCache = Arc<Mutex<ChunkCache>>;
+
+/// Borrows the vocabulary and shares immutable ranks. A cache serializes its users.
 pub struct Encoder<'a> {
     vocab: &'a Vocabulary,
     base_vocab_size: usize,
     pub(crate) reserved: Option<ReservedTokens>,
-    cache: Option<Mutex<ChunkCache>>,
-    merge_ranks: HashMap<Pair, (usize, TokenId)>,
+    cache: Option<SharedCache>,
+    merge_ranks: Ranks,
 }
 
 impl<'a> Encoder<'a> {
-    pub(crate) fn new(
+    #[cfg(test)]
+    pub(crate) fn new(vocab: &'a Vocabulary, rules: &[MergeRule], base: usize) -> Self {
+        Self::shared(vocab, Self::ranks(rules), base, None, None)
+    }
+
+    pub(crate) fn ranks(rules: &[MergeRule]) -> Ranks {
+        Arc::new(
+            rules
+                .iter()
+                .enumerate()
+                .map(|(rank, rule)| (rule.pair, (rank, rule.new_id)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn shared(
         vocab: &'a Vocabulary,
-        merge_rules: &[MergeRule],
+        merge_ranks: Ranks,
         base_vocab_size: usize,
+        reserved: Option<ReservedTokens>,
+        cache: Option<SharedCache>,
     ) -> Self {
-        let mut merge_ranks = HashMap::new();
-
-        for (rank, rule) in merge_rules.iter().enumerate() {
-            merge_ranks.insert(rule.pair, (rank, rule.new_id));
-        }
-
         Self {
             vocab,
-            base_vocab_size,
             merge_ranks,
-            reserved: None,
-            cache: None,
+            base_vocab_size,
+            reserved,
+            cache,
         }
     }
 
@@ -123,14 +138,14 @@ impl<'a> Encoder<'a> {
 
     /// Enable model-local FIFO caching. Capacity zero disables all cache operations.
     pub fn with_cache(mut self, capacity: usize) -> Self {
-        self.cache = (capacity > 0).then(|| Mutex::new(ChunkCache::new(capacity)));
+        self.cache = (capacity > 0).then(|| Arc::new(Mutex::new(ChunkCache::new(capacity))));
         self
     }
 
     pub fn cache_stats(&self) -> CacheStats {
         self.cache
             .as_ref()
-            .map(|cache| cache.lock().expect("cache lock").stats())
+            .map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()).stats())
             .unwrap_or_default()
     }
 

@@ -47,7 +47,38 @@ fn integer<T: TryFrom<u64>>(value: Value) -> io::Result<T> {
     T::try_from(value.number()?).map_err(|_| invalid("integer out of range"))
 }
 
+/// A native text token, raw byte value or named control without angle brackets.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Token<'a> {
+    Text(&'a str),
+    Byte(u8),
+    Control(&'static str),
+}
+
+/// Zero-based failing row and the original error.
+#[derive(Debug)]
+pub struct BatchError {
+    pub index: usize,
+    pub cause: io::Error,
+}
+impl std::fmt::Display for BatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "batch item {}: {}", self.index, self.cause)
+    }
+}
+impl std::error::Error for BatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+fn indexed(index: usize, cause: io::Error) -> io::Error {
+    io::Error::new(cause.kind(), BatchError { index, cause })
+}
+
+/// An immutable trained tokenizer. Its optional cache and lazy rank index are runtime-only.
 pub struct Model {
+    ranks: std::sync::OnceLock<crate::encoder::Ranks>,
+    cache: Option<crate::encoder::SharedCache>,
     reserved: Option<ReservedTokens>,
     vocab: Vocabulary,
     base_vocab_size: usize,
@@ -57,6 +88,7 @@ pub struct Model {
 }
 
 impl Model {
+    /// Train a format 2 model with the default 500-merge budget.
     pub fn train(path: &str) -> io::Result<Self> {
         Ok(Self::train_with_options(path, TrainOptions::default())?.0)
     }
@@ -74,6 +106,7 @@ impl Model {
         Ok(model)
     }
 
+    /// Train from UTF-8 lines. The reference backend accepts one worker. Times exclude saving.
     pub fn train_with_options(path: &str, opts: TrainOptions) -> io::Result<(Self, TrainingStats)> {
         crate::training::check_workers(opts.workers)?;
         if opts.min_frequency == 0 {
@@ -119,6 +152,8 @@ impl Model {
         };
         stats.bpe = stage.elapsed();
         let model = Self {
+            ranks: Default::default(),
+            cache: None,
             reserved: None,
             vocab,
             base_vocab_size,
@@ -145,6 +180,7 @@ impl Model {
         self.reserved
     }
 
+    /// Total ID count including any byte and control suffix.
     pub fn vocab_size(&self) -> usize {
         self.reserved
             .map_or(self.vocab.id_to_token.len(), |r| r.pad() as usize + 1)
@@ -157,10 +193,79 @@ impl Model {
             .is_some_and(|&id| (id as usize) < self.base_vocab_size)
     }
 
+    /// Select the shared FIFO capacity for single-item calls. Zero disables it.
+    pub fn with_cache(mut self, capacity: usize) -> Self {
+        self.cache = (capacity > 0).then(|| {
+            std::sync::Arc::new(std::sync::Mutex::new(crate::cache::ChunkCache::new(
+                capacity,
+            )))
+        });
+        self
+    }
+    /// Reuses the immutable rank index and optional model-local cache.
     pub fn encoder(&self) -> Encoder<'_> {
-        let mut encoder = Encoder::new(&self.vocab, &self.merges, self.base_vocab_size);
-        encoder.reserved = self.reserved;
-        encoder
+        Encoder::shared(
+            &self.vocab,
+            self.ranks
+                .get_or_init(|| Encoder::ranks(&self.merges))
+                .clone(),
+            self.base_vocab_size,
+            self.reserved,
+            self.cache.clone(),
+        )
+    }
+    /// Encode with no automatic controls.
+    pub fn encode(&self, text: &str) -> io::Result<Vec<TokenId>> {
+        self.encoder().encode(text)
+    }
+    /// On-disk format generation.
+    pub fn model_version(&self) -> u8 {
+        if self.reserved.is_some() { 2 } else { 1 }
+    }
+    /// Number of learned graphemes before BPE.
+    pub fn base_vocab_size(&self) -> usize {
+        self.base_vocab_size
+    }
+    /// Base and merged text tokens, excluding all reserved IDs.
+    pub fn native_vocab_size(&self) -> usize {
+        self.vocab.id_to_token.len()
+    }
+    /// Exact native lookup, with no interpretation of control labels.
+    pub fn token_to_id(&self, text: &str) -> Option<TokenId> {
+        self.vocab.token_to_id.get(text).copied()
+    }
+    /// Inspect any valid ID without interpreting raw bytes as UTF-8.
+    pub fn id_to_token(&self, id: TokenId) -> Option<Token<'_>> {
+        if let Some(s) = self.vocab.id_to_token.get(id as usize) {
+            return Some(Token::Text(s));
+        }
+        let layout = self.reserved?;
+        if let Some(b) = layout.byte_value(id) {
+            return Some(Token::Byte(b));
+        }
+        layout
+            .specials()
+            .into_iter()
+            .find(|(_, x)| *x == id)
+            .map(|(name, _)| Token::Control(name))
+    }
+    /// Strict decoding in input order. The entire result is returned in memory.
+    pub fn decode_batch<T: AsRef<[TokenId]> + Sync>(
+        &self,
+        rows: &[T],
+        workers: usize,
+        policy: SpecialPolicy,
+    ) -> io::Result<Vec<String>> {
+        let parts = crate::corpus::parallel(rows, workers, |start, part| {
+            part.iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    self.decode_with_policy(row.as_ref(), policy)
+                        .map_err(|e| indexed(start + i, e))
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        Ok(parts.into_iter().flatten().collect())
     }
 
     /// Process caller-supplied rows in order. Each worker owns its own optional cache.
@@ -171,19 +276,26 @@ impl Model {
         capacity: usize,
         options: crate::EncodeOptions,
     ) -> io::Result<Vec<Vec<TokenId>>> {
-        let parts = crate::corpus::parallel(rows, workers, |part| {
+        let parts = crate::corpus::parallel(rows, workers, |start, part| {
             let encoder = self.encoder().with_cache(capacity);
             part.iter()
-                .map(|s| encoder.encode_with_options(s.as_ref(), options))
+                .enumerate()
+                .map(|(i, s)| {
+                    encoder
+                        .encode_with_options(s.as_ref(), options)
+                        .map_err(|e| indexed(start + i, e))
+                })
                 .collect::<io::Result<Vec<_>>>()
         })?;
         Ok(parts.into_iter().flatten().collect())
     }
 
+    /// Decode strictly, displaying controls as visible markers.
     pub fn decode(&self, ids: &[TokenId]) -> io::Result<String> {
         self.decode_with_policy(ids, SpecialPolicy::Preserve)
     }
 
+    /// Decode valid byte runs and either preserve or omit control IDs.
     pub fn decode_with_policy(&self, ids: &[TokenId], policy: SpecialPolicy) -> io::Result<String> {
         if self.reserved.is_none() {
             return decode(ids, &self.vocab);
@@ -191,10 +303,12 @@ impl Model {
         decode_with_policy(ids, &self.vocab, self.reserved, policy)
     }
 
+    /// Write canonical model JSON, replacing an existing destination.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         self.save_to(path, true)
     }
 
+    /// Write canonical model JSON and fail if the destination exists.
     pub fn save_new(&self, path: &Path) -> io::Result<()> {
         self.save_to(path, false)
     }
@@ -227,7 +341,7 @@ impl Model {
         Err(io::Error::other("unable to allocate temporary model file"))
     }
 
-    fn write(&self, mut out: impl Write) -> io::Result<()> {
+    pub(crate) fn write(&self, mut out: impl Write) -> io::Result<()> {
         let version = if self.reserved.is_some() {
             FORMAT_VERSION
         } else {
@@ -275,6 +389,7 @@ impl Model {
         out.flush()
     }
 
+    /// Validate and load V1 or format 2 JSON without changing the learned IDs.
     pub fn load(path: &Path) -> io::Result<Self> {
         Self::from_json(&fs::read_to_string(path)?)
     }
@@ -377,6 +492,8 @@ impl Model {
             frequencies: Default::default(),
         };
         Ok(Self {
+            ranks: Default::default(),
+            cache: None,
             reserved,
             vocab,
             base_vocab_size,

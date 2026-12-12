@@ -6,7 +6,7 @@ use crate::vocabulary::Vocabulary;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecialPolicy {
-    /// Render control IDs as <BOS>, <EOS> and <PAD> in the returned string.
+    /// Render control IDs as `<BOS>`, `<EOS>` and `<PAD>` in the returned string.
     Preserve,
     /// Omit control IDs and keep all ordinary text, including literal markers.
     Skip,

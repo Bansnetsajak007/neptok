@@ -13,18 +13,21 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(crate) fn parallel<T: Sync, R: Send>(
     rows: &[T],
     workers: usize,
-    process: impl Fn(&[T]) -> io::Result<R> + Sync,
+    process: impl Fn(usize, &[T]) -> io::Result<R> + Sync,
 ) -> io::Result<Vec<R>> {
     check_workers(workers)?;
     if workers == 1 || rows.len() < 2 {
-        return Ok(vec![process(rows)?]);
+        return Ok(vec![process(0, rows)?]);
     }
     thread::scope(|scope| {
         let handles = rows
             .chunks(rows.len().div_ceil(workers))
-            .map(|part| {
+            .enumerate()
+            .map(|(i, part)| {
                 let process = &process;
-                thread::Builder::new().spawn_scoped(scope, move || process(part))
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    process(i * rows.len().div_ceil(workers), part)
+                })
             })
             .collect::<io::Result<Vec<_>>>()?;
         handles
@@ -75,7 +78,7 @@ fn collect(path: &str, workers: usize) -> io::Result<Chunks> {
             count(&batch, &mut chunks)?;
             continue;
         }
-        for part in parallel(&batch, workers, |rows| {
+        for part in parallel(&batch, workers, |_, rows| {
             let mut local = Chunks::new();
             count(rows, &mut local)?;
             Ok(local)

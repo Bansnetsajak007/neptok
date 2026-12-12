@@ -110,10 +110,87 @@ In Rust, load a model with `neptok::Model::load`. Use `model.vocab_size()` for t
 
 `record_coverage_pct` counts complete lines the encoder can represent. `base_grapheme_coverage_pct` counts individual grapheme occurrences known before fallback, including those on failed lines. `fallback_pct` reports the share of output IDs used for fallback. `round_trip_pct` checks NFC reconstruction on encoded lines. Ratios with an empty denominator are reported as `NA`.
 
+## Python installation
+
+Use a virtual environment with standard GIL-enabled CPython 3.11–3.14. The extension builds separately from the Rust core. From the repository root, build a wheel locally and install it.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install maturin==1.10.2
+maturin build --release --locked --manifest-path bindings/python/Cargo.toml
+python -m pip install bindings/python/target/wheels/neptok-*.whl
+python -m pip install numpy
+```
+
+NumPy is optional. The Linux x86-64 wheel was tested with CPython 3.11, 3.12 and 3.14. Free-threaded Python, other operating systems and 3.13 are unverified. Use a compatible Rust toolchain for the model's Unicode table versions.
+
+```python
+from neptok import Tokenizer
+
+tok = Tokenizer.train("tests/fixtures/tiny_nepali.txt", merges=500,
+                      min_frequency=2, workers=2, backend="optimized")
+print(tok.training_stats)
+tok.save("target/tiny-python.json")
+tok = Tokenizer.from_file("target/tiny-python.json", cache_capacity=0)
+ids = tok.encode("मेरो नाम सजक हो।", add_bos=True, add_eos=True)
+print(ids, tok.decode(ids, skip_special_tokens=True))
+texts = ["नेपाल", "", "Hello नेपाल 👩‍💻"]
+rows = tok.encode_batch(texts, workers=2)
+assert tok.decode_batch(rows, workers=2) == texts
+values, offsets = tok.encode_batch_numpy(texts, workers=2)
+assert tok.decode_batch_numpy(values, offsets) == texts
+assert tok.decode(tok.encode_numpy("नेपाल")) == "नेपाल"
+```
+
+- `vocab_size` includes reserved IDs. `native_vocab_size` counts learned text tokens and `base_vocab_size` counts initial graphemes. `model_version` identifies the file format. `bos_token_id`, `eos_token_id` and `pad_token_id` are `None` on V1. `training_stats` is available only on a freshly trained instance.
+- `token_to_id` looks up exact native text and returns `None` on a miss. `id_to_token` returns a `Token(kind, value)` with kind `text`, `byte` (integer 0–255) or `control` (BOS, EOS or PAD). Literal markers are ordinary text. Invalid IDs raise an exception.
+- The default encoding returns `list[int]`. Use Python strings, including multiline strings or embedded NUL. Lone surrogates are invalid. Decode accepts lists of ordinary Python integers in the model range or compact arrays. Bad types, ranges, UTF-8 or models raise Python errors. Filesystem failures retain OS errors.
+- NumPy output is read-only, contiguous little-endian uint32. Flattened batches add uint64 token offsets starting at zero and ending at the ID count. Equal offsets represent empty sequences. Returned arrays retain their backing Python bytes after the tokenizer is released. Rust packs bytes and Python takes a buffer view. Input arrays must have the same dtypes, one dimension and contiguous storage. Use `numpy.ascontiguousarray` on strided slices. Array decoding copies input before native work.
+- One tokenizer can serve concurrent Python threads. Native work releases the GIL after input extraction. Result conversion requires the GIL. A positive `cache_capacity` shares a bounded FIFO across ordinary single-string calls. Inspect `cache_stats` for hits, misses and entries. Batch and NumPy operations use fresh worker-local caches. The default is zero. Avoid multiplying parallel jobs by large worker counts. In-memory batches retain inputs, outputs and temporary conversion buffers.
+
+## Rust library and file input
+
+Run `cargo doc --no-deps --open` for API documentation. `Model` owns its vocabulary, lazily shares rank lookups and can be shared across threads. `model.encoder()` borrows it. `Model::save` replaces a destination and `save_new` refuses an existing file. `Model::train_with_options` takes a `TrainOptions` with `TrainerBackend::Reference` or `Optimized`. Use `encoder.encode_reference` for comparison. Errors use `std::io::Result` with zero-based `BatchError` indices on row failures.
+
+```rust
+use neptok::{Model, SpecialPolicy};
+
+let model = Model::load("target/demo.json".as_ref())?;
+let ids = model.encode("नेपाल")?;
+let rows = model.encode_batch(&["नेपाल", ""], 2, 0, Default::default())?;
+let texts = model.decode_batch(&rows, 2, SpecialPolicy::Preserve)?;
+assert_eq!(texts[0], model.decode(&ids)?);
+```
+
+For a single complete UTF-8 string, `encode-file` reads a path or `-` for stdin and returns a JSON ID array. It preserves embedded NUL and line endings and accepts `--bos` and `--eos`. Use the existing `encode` command for separate text arguments. For bounded offline processing, see [dataset format and commands](DATASETS.md).
+
+```bash
+printf 'नेपाल\0\n' | cargo run --release -- encode-file target/demo.json -
+cargo run --release -- encode-file target/demo.json tests/fixtures/tiny_nepali.txt
+cargo run --release -- tokenize-file target/demo.json tests/fixtures/tiny_nepali.txt target/example-dataset --workers 2 --eos
+cargo run --release -- validate-dataset target/demo.json target/example-dataset
+```
+
+For development, install pytest and NumPy in the virtual environment. Build the CLI and the independent reference executable, then run the tests. The two optional news checks require `NEPTOK_NEWS` pointing at the processed split directory and the historical `tokenizer-v2.json` at the repository root.
+
+```bash
+cargo test --release
+cargo build --release --locked
+cargo build --release --example oracle
+maturin develop --release --locked --manifest-path bindings/python/Cargo.toml
+python -m pip install pytest numpy
+python -m pytest bindings/python/tests
+```
+
 ## File guide
 
 | File | What it does |
 | --- | --- |
+| [`src/dataset.rs`](src/dataset.rs) | Writes bounded batches and verifies dataset integrity. |
+| [`bindings/python/`](bindings/python/) | Packages the native extension, typed Python API, benchmark and tests. |
+| [`examples/oracle.rs`](examples/oracle.rs) | Computes independent reference IDs for cross-language tests. |
+| [`tests/api.rs`](tests/api.rs) | Tests the public Rust interface as a consumer. |
 | [`src/lib.rs`](src/lib.rs) | Exposes the tokenizer as a Rust library. |
 | [`src/reserved.rs`](src/reserved.rs) | Assigns distinct IDs to bytes and control tokens. |
 | [`src/main.rs`](src/main.rs) | Reads command-line arguments and runs `train`, `upgrade`, `info`, `encode`, `decode`, or `evaluate`. |
