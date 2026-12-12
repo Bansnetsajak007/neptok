@@ -1,4 +1,6 @@
 /target
+/review-docs/
 /tokenizer.json
+/tokenizer-v2.json
 /vocab.txt
 /merges.txt

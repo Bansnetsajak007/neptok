@@ -1,4 +1,4 @@
-// Version 1 uses objects, arrays, strings and unsigned integers only.
+// Both model versions use objects, arrays, strings and unsigned integers only.
 use super::invalid;
 use std::collections::BTreeMap;
 use std::fmt::Write;

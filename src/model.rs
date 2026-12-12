@@ -1,16 +1,17 @@
 mod json;
 
 use crate::bpe::{MergeRule, TokenId, build_training_corpus, train_bpe};
-use crate::decoder::decode;
+use crate::decoder::{decode, decode_with_policy};
 use crate::encoder::Encoder;
 use crate::vocabulary::{Vocabulary, build_vocabulary};
+use crate::{ReservedTokens, SpecialPolicy};
 use json::{Value, quote};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-const FORMAT_VERSION: u64 = 1;
+const FORMAT_VERSION: u64 = 2;
 fn policies() -> [(&'static str, String); 5] {
     [
         ("algorithm", "grapheme-bpe".into()),
@@ -46,6 +47,7 @@ fn integer<T: TryFrom<u64>>(value: Value) -> io::Result<T> {
 }
 
 pub struct Model {
+    reserved: Option<ReservedTokens>,
     vocab: Vocabulary,
     base_vocab_size: usize,
     merges: Vec<MergeRule>,
@@ -55,19 +57,47 @@ pub struct Model {
 
 impl Model {
     pub fn train(path: &str) -> io::Result<Self> {
+        Self::train_legacy(path)?.upgrade()
+    }
+
+    pub(crate) fn train_legacy(path: &str) -> io::Result<Self> {
         let mut vocab = build_vocabulary(path)?;
-        let base_vocab_size = vocab.id_to_token.len();
+        let base_vocab_size = vocab.frequencies.len();
+        // Bound the next-ID casts in the trainer before it generates any merges.
+        if base_vocab_size > u32::MAX as usize - 500 {
+            return Err(invalid("training target exceeds token ID space"));
+        }
         let mut corpus = build_training_corpus(path, &vocab)?;
         let target_vocab_size = base_vocab_size + 500;
         let min_frequency = 2;
         let merges = train_bpe(&mut vocab, &mut corpus, target_vocab_size, min_frequency);
         Ok(Self {
+            reserved: None,
             vocab,
             base_vocab_size,
             merges,
             target_vocab_size,
             min_frequency,
         })
+    }
+
+    /// Explicit, append-only conversion. All native IDs and merge ranks survive.
+    pub fn upgrade(mut self) -> io::Result<Self> {
+        if self.reserved.is_some() {
+            return Err(invalid("model is already format 2"));
+        }
+        self.reserved = Some(ReservedTokens::new(self.vocab.id_to_token.len())?);
+        Ok(self)
+    }
+
+    /// Format 1 has no reserved IDs. Format 2 includes bytes, BOS, EOS and PAD.
+    pub fn reserved(&self) -> Option<ReservedTokens> {
+        self.reserved
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.reserved
+            .map_or(self.vocab.id_to_token.len(), |r| r.pad() as usize + 1)
     }
 
     pub fn contains_base_grapheme(&self, text: &str) -> bool {
@@ -78,14 +108,31 @@ impl Model {
     }
 
     pub fn encoder(&self) -> Encoder<'_> {
-        Encoder::new(&self.vocab, &self.merges, self.base_vocab_size)
+        let mut encoder = Encoder::new(&self.vocab, &self.merges, self.base_vocab_size);
+        encoder.reserved = self.reserved;
+        encoder
     }
 
     pub fn decode(&self, ids: &[TokenId]) -> io::Result<String> {
-        decode(ids, &self.vocab)
+        self.decode_with_policy(ids, SpecialPolicy::Preserve)
+    }
+
+    pub fn decode_with_policy(&self, ids: &[TokenId], policy: SpecialPolicy) -> io::Result<String> {
+        if self.reserved.is_none() {
+            return decode(ids, &self.vocab);
+        }
+        decode_with_policy(ids, &self.vocab, self.reserved, policy)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.save_to(path, true)
+    }
+
+    pub fn save_new(&self, path: &Path) -> io::Result<()> {
+        self.save_to(path, false)
+    }
+
+    fn save_to(&self, path: &Path, replace: bool) -> io::Result<()> {
         // Stage beside the destination so rename publishes a complete file.
         let parent = path.parent().unwrap_or(Path::new("."));
         for suffix in 0u32.. {
@@ -98,10 +145,14 @@ impl Model {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             };
-            let result = self
-                .write(BufWriter::new(file))
-                .and_then(|_| fs::rename(&temp, path));
-            if result.is_err() {
+            let result = self.write(BufWriter::new(file)).and_then(|_| {
+                if replace {
+                    fs::rename(&temp, path)
+                } else {
+                    fs::hard_link(&temp, path)
+                }
+            });
+            if !replace || result.is_err() {
                 let _ = fs::remove_file(temp);
             }
             return result;
@@ -110,7 +161,25 @@ impl Model {
     }
 
     fn write(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out, "{{\n  \"format_version\": {FORMAT_VERSION},")?;
+        let version = if self.reserved.is_some() {
+            FORMAT_VERSION
+        } else {
+            1
+        };
+        writeln!(out, "{{\n  \"format_version\": {version},")?;
+        if let Some(layout) = self.reserved {
+            writeln!(out, "  \"total_vocab_size\": {},", self.vocab_size())?;
+            writeln!(
+                out,
+                "  \"special_tokens\": {{\"BOS\": {}, \"EOS\": {}, \"PAD\": {}}},",
+                layout.bos(),
+                layout.eos(),
+                layout.pad()
+            )?;
+            // Array position is the byte value. Entries are IDs, never text.
+            let bytes = std::array::from_fn::<_, 256, _>(|i| layout.byte_id(i as u8));
+            writeln!(out, "  \"byte_ids\": {bytes:?},")?;
+        }
         for (key, value) in policies() {
             writeln!(out, "  \"{key}\": {},", quote(&value))?;
         }
@@ -146,7 +215,7 @@ impl Model {
     fn from_json(input: &str) -> io::Result<Self> {
         let mut fields = json::parse(input)?.object()?;
         let version = field(&mut fields, "format_version")?.number()?;
-        if version != FORMAT_VERSION {
+        if version != 1 && version != FORMAT_VERSION {
             return Err(invalid(format!("unsupported format_version {version}")));
         }
         for (key, expected) in policies() {
@@ -158,6 +227,9 @@ impl Model {
         let base_vocab_size: usize = integer(field(&mut fields, "base_vocab_size")?)?;
         let target_vocab_size: usize = integer(field(&mut fields, "target_vocab_size")?)?;
         let min_frequency = field(&mut fields, "min_frequency")?.number()?;
+        if min_frequency == 0 {
+            return Err(invalid("min_frequency must be positive"));
+        }
         let tokens = field(&mut fields, "tokens")?.array()?;
         let rules = field(&mut fields, "merges")?.array()?;
         if tokens.len().checked_sub(base_vocab_size) != Some(rules.len()) {
@@ -167,6 +239,14 @@ impl Model {
         }
         if target_vocab_size < tokens.len() {
             return Err(invalid("target_vocab_size below final size"));
+        }
+        let reserved = if version == FORMAT_VERSION {
+            Some(read_reserved(&mut fields, tokens.len())?)
+        } else {
+            None
+        };
+        if let Some(key) = fields.keys().next() {
+            return Err(invalid(format!("unexpected model field {key}")));
         }
         let mut id_to_token = Vec::with_capacity(tokens.len());
         let mut token_to_id = HashMap::with_capacity(tokens.len());
@@ -196,6 +276,9 @@ impl Model {
             let pair: (TokenId, TokenId) = (integer(left)?, integer(right)?);
             let new_id: TokenId = integer(field(&mut rule, "new_id")?)?;
             let frequency = field(&mut rule, "frequency")?.number()?;
+            if let Some(key) = rule.keys().next() {
+                return Err(invalid(format!("unexpected field {key} at merge {rank}")));
+            }
             if new_id as usize != base_vocab_size + rank || pair.0 >= new_id || pair.1 >= new_id {
                 return Err(invalid(format!(
                     "invalid token reference or result ID at merge {rank}"
@@ -227,6 +310,7 @@ impl Model {
             frequencies: Default::default(),
         };
         Ok(Self {
+            reserved,
             vocab,
             base_vocab_size,
             merges,
@@ -241,6 +325,14 @@ impl Model {
         for (id, token) in self.vocab.id_to_token.iter().enumerate() {
             writeln!(vocab, "ID: {} | Token: {:?}", id, token)?;
         }
+        if let Some(layout) = self.reserved {
+            for byte in 0..=255u8 {
+                writeln!(vocab, "ID: {} | Byte: 0x{byte:02X}", layout.byte_id(byte))?;
+            }
+            for (name, id) in layout.specials() {
+                writeln!(vocab, "ID: {id} | Special: {name}")?;
+            }
+        }
         vocab.flush()?;
         let mut merges = BufWriter::new(File::create(directory.join("merges.txt"))?);
         for (rank, rule) in self.merges.iter().enumerate() {
@@ -252,6 +344,40 @@ impl Model {
         }
         merges.flush()
     }
+}
+
+fn read_reserved(
+    fields: &mut BTreeMap<String, Value>,
+    text_count: usize,
+) -> io::Result<ReservedTokens> {
+    let layout = ReservedTokens::new(text_count)?;
+    let total: usize = integer(field(fields, "total_vocab_size")?)?;
+    if total != layout.pad() as usize + 1 {
+        return Err(invalid("inconsistent total_vocab_size"));
+    }
+    let bytes = field(fields, "byte_ids")?.array()?;
+    if bytes.len() != 256 {
+        return Err(invalid("byte_ids requires exactly 256 IDs"));
+    }
+    for (value, entry) in bytes.into_iter().enumerate() {
+        let id: TokenId = integer(entry)?;
+        if id != layout.byte_id(value as u8) {
+            return Err(invalid(format!(
+                "invalid reserved ID {id} for byte {value}"
+            )));
+        }
+    }
+    let mut specials = field(fields, "special_tokens")?.object()?;
+    for (name, expected) in layout.specials() {
+        let id: TokenId = integer(field(&mut specials, name)?)?;
+        if id != expected {
+            return Err(invalid(format!("invalid reserved ID {id} for {name}")));
+        }
+    }
+    if !specials.is_empty() {
+        return Err(invalid("unsupported special token"));
+    }
+    Ok(layout)
 }
 
 #[cfg(test)]

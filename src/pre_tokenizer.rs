@@ -50,10 +50,10 @@ pub fn pre_tokenize(text: &str) -> Vec<String> {
     for grapheme in text.graphemes(true) {
         let current_type = classify(grapheme);
 
-        if previous_type != Some(current_type) || current_type == TokenType::Symbol {
-            if !current.is_empty() {
-                chunks.push(std::mem::take(&mut current));
-            }
+        if !current.is_empty()
+            && (previous_type != Some(current_type) || current_type == TokenType::Symbol)
+        {
+            chunks.push(std::mem::take(&mut current));
         }
 
         current.push_str(grapheme);

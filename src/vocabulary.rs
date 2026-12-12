@@ -50,7 +50,9 @@ pub fn build_vocabulary(path: &str) -> io::Result<Vocabulary> {
     let mut id_to_token = Vec::new();
 
     for (id, token) in frequencies.keys().enumerate() {
-        token_to_id.insert(token.clone(), id as u32);
+        let id = u32::try_from(id)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many base tokens"))?;
+        token_to_id.insert(token.clone(), id);
         id_to_token.push(token.clone());
     }
 

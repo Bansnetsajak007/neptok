@@ -1,4 +1,4 @@
-# Neptok V1
+# Neptok
 
 Neptok is a Nepali tokenizer written in Rust. It turns text into a sequence of numbers called **token IDs** and can turn those IDs back into text. You can train it on your own Nepali text, save the vocabulary and merge rules in a JSON file, and reuse that file whenever you encode or decode.
 
@@ -10,7 +10,7 @@ Take the word **नेपाल**. Neptok starts with three pieces called *graph
 ने + पा + ल  →  नेपा + ल  →  नेपाल
 ```
 
-This is how the included example learns to represent `नेपाल` with one token. During training, Neptok counts neighboring pairs and repeatedly joins the most frequent eligible pair. This process is called **Byte Pair Encoding (BPE)**. V1 learns up to 500 merges, and a pair must appear at least twice to qualify.
+This is how the included example learns to represent `नेपाल` with one token. During training, Neptok counts neighboring pairs and repeatedly joins the most frequent eligible pair. This process is called **Byte Pair Encoding (BPE)**. The trainer learns up to 500 merges, and a pair must appear at least twice to qualify.
 
 When encoding new text, Neptok applies the learned rules in order. It keeps words, numbers, spaces, and punctuation separate, so a merge never crosses a word boundary. Decoding looks up each ID and joins the pieces back together.
 
@@ -41,28 +41,59 @@ The result is **नेपाल एक सुन्दर देश हो।** 
 
 ## Train and evaluate on your own text
 
-Prepare two UTF-8 text files with one record per line. Use `train.txt` to learn the vocabulary and keep `validation.txt` aside to check how well the model handles new text. Choose a fresh output filename if you already have a `tokenizer.json` you want to keep.
+Prepare two UTF-8 text files with one record per line. Use `train.txt` to learn the vocabulary and keep `validation.txt` aside to check how well the model handles new text. Training replaces the output file, so choose a fresh name for each model you want to keep.
 
 ```bash
-cargo run --release -- train train.txt tokenizer.json
-cargo run --release -- evaluate tokenizer.json validation.txt
+cargo run --release -- train train.txt my-model.json
+cargo run --release -- evaluate my-model.json validation.txt
 ```
 
 The evaluation prints CSV rows. Compare `supported_records` with `records` to see how many lines the model could encode and decode correctly. It also counts unseen graphemes and measures encoding and decoding speed.
 
 To inspect what the model learned, append `--export-text inspection` to the training command. Neptok creates a new directory called `inspection` with `vocab.txt` for token IDs and their text, and `merges.txt` for the rules in the order they were learned.
 
-## What V1 can handle
+## Unicode and byte fallback
 
-- **New words** can be encoded if the model knows every grapheme in them. A single unknown grapheme causes an `Unknown grapheme` error for the whole input.
-- **Repeated spaces and punctuation** survive encoding and decoding. Neptok first applies Unicode NFC normalization, so equivalent spellings such as `e` plus a combining accent and `é` decode to the same text.
-- **Line breaks** separate training records. V1 does not learn them as tokens, so encode multiline text one line at a time and keep the line breaks separately.
+New models use **format 2**. Neptok first normalizes text to Unicode NFC. It uses the learned tokens wherever possible. If a whole grapheme is missing, Neptok encodes its UTF-8 bytes in order. For example, an unseen `A` takes one byte token and an unseen `🦊` takes four. The decoder reads consecutive bytes together and reports an error for invalid UTF-8 or an invalid ID.
+
+For ordinary text, decoding the IDs returns the NFC form of the input, including spaces, tabs, line breaks, and emoji. Training and evaluation treat line endings as record separators. The encoder preserves line endings supplied as part of a string. Use the Rust API for embedded NUL characters, which shell arguments cannot carry.
+
+### Upgrade an existing V1 model
+
+V1 files keep their original IDs and return an error for unseen graphemes. To add fallback and special tokens without retraining, write a separate file. The upgrade command requires a new destination.
+
+```bash
+cargo run --release -- upgrade tokenizer.json tokenizer-v2.json
+cargo run --release -- info tokenizer-v2.json
+```
+
+For a model with `N` learned text tokens, byte value `b` gets ID `N + b`. The next three IDs are BOS (beginning of sequence), EOS (end of sequence), and PAD (padding). The total vocabulary size is `N + 259`. The JSON stores text in `tokens`, byte IDs in `byte_ids`, and control IDs in `special_tokens`. Use `total_vocab_size` for the full count. The loader checks the Unicode table versions recorded at training time.
+
+### Use special tokens
+
+With the tiny model from the example, these commands produce `282 25 283`, `<BOS>नेपाल<EOS>`, and `नेपाल`, respectively.
+
+```bash
+cargo run --release -- encode target/demo.json --bos --eos 'नेपाल'
+cargo run --release -- decode target/demo.json --preserve-special 282 25 283
+cargo run --release -- decode target/demo.json --skip-special 282 25 283
+```
+
+By default the encoder inserts no controls and the decoder displays any supplied controls. Literal text like `<BOS>` stays ordinary text, even when decoding with `--skip-special`. To encode a CLI flag as text, put `--` before it. Use `info` to find the PAD ID for manual padding.
+
+In Rust, load a model with `neptok::Model::load`. Use `model.vocab_size()` for the full count and `model.reserved()` for the optional layout, which provides `bos()`, `eos()`, `pad()`, and `byte_id(b)`. The encoder accepts `EncodeOptions` through `encode_with_options`. Pass `SpecialPolicy::Skip` or `SpecialPolicy::Preserve` to `model.decode_with_policy`.
+
+### Read evaluation results
+
+`record_coverage_pct` counts complete lines the encoder can represent. `base_grapheme_coverage_pct` counts individual grapheme occurrences known before fallback, including those on failed lines. `fallback_pct` reports the share of output IDs used for fallback. `round_trip_pct` checks NFC reconstruction on encoded lines. Ratios with an empty denominator are reported as `NA`.
 
 ## File guide
 
 | File | What it does |
 | --- | --- |
-| [`src/main.rs`](src/main.rs) | Reads command-line arguments and runs `train`, `encode`, `decode`, or `evaluate`. |
+| [`src/lib.rs`](src/lib.rs) | Exposes the tokenizer as a Rust library. |
+| [`src/reserved.rs`](src/reserved.rs) | Assigns distinct IDs to bytes and control tokens. |
+| [`src/main.rs`](src/main.rs) | Reads command-line arguments and runs `train`, `upgrade`, `info`, `encode`, `decode`, or `evaluate`. |
 | [`src/normalizer.rs`](src/normalizer.rs) | Converts text to the same Unicode form before training and encoding. |
 | [`src/pre_tokenizer.rs`](src/pre_tokenizer.rs) | Separates words, numbers, whitespace, and symbols while keeping the original spacing. |
 | [`src/segmenter.rs`](src/segmenter.rs) | Splits each piece into grapheme clusters such as `ने`, `पा`, and `ल`. |
@@ -75,6 +106,7 @@ To inspect what the model learned, append `--export-text inspection` to the trai
 | [`src/evaluation.rs`](src/evaluation.rs) | Checks how much text the model supports, verifies decoded text, and measures speed. |
 | [`src/phase8_tests.rs`](src/phase8_tests.rs) | Tests encoding, decoding, merge order, spacing, and error handling. |
 | [`src/model/tests.rs`](src/model/tests.rs) | Checks that saved models reload correctly and damaged files are rejected. |
+| [`tests/robustness.rs`](tests/robustness.rs) | Tests the CLI, controls, fallback, and 10,000 seeded Unicode inputs. |
 | [`tests/fixtures/tiny_nepali.txt`](tests/fixtures/tiny_nepali.txt) | Supplies the two training lines used by the example and tests. |
 | [`Cargo.toml`](Cargo.toml) | Defines the Rust project and lists the libraries it uses. |
 | [`Cargo.lock`](Cargo.lock) | Records the exact library versions used to build the project. |

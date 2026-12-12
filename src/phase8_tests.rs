@@ -1,4 +1,4 @@
-use super::*;
+use crate::{bpe, vocabulary};
 use crate::{
     bpe::{build_training_corpus, train_bpe},
     decoder::decode,
@@ -6,6 +6,7 @@ use crate::{
     vocabulary::build_vocabulary,
 };
 use bpe::{MergeRule, TokenId};
+use std::io;
 use vocabulary::Vocabulary;
 
 fn vocabulary(tokens: &[&str]) -> Vocabulary {

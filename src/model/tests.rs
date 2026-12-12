@@ -15,7 +15,7 @@ fn saved_model_matches_trained_model_without_corpus() -> io::Result<()> {
     let result = (|| {
         let text = "नेपाल  \t\0\\\" 😀 cafe\u{301}।";
         fs::write(&corpus, format!("{text}\n{text}\n"))?;
-        let trained = Model::train(corpus.to_str().unwrap())?;
+        let trained = Model::train_legacy(corpus.to_str().unwrap())?;
         fs::remove_file(&corpus)?;
         let ids = trained.encoder().encode(text)?;
         let expected = trained.decode(&ids)?;
@@ -44,7 +44,7 @@ fn saved_model_matches_trained_model_without_corpus() -> io::Result<()> {
 
 #[test]
 fn rejects_incompatible_headers_and_corrupt_merges() -> io::Result<()> {
-    let mut trained = Model::train(FIXTURE)?;
+    let mut trained = Model::train_legacy(FIXTURE)?;
     // Use a fixed vocabulary to make each corruption independent of fixture ranks.
     trained.vocab.id_to_token = ["a", "b", "ab", "aba"].map(String::from).to_vec();
     trained.base_vocab_size = 2;
@@ -64,10 +64,12 @@ fn rejects_incompatible_headers_and_corrupt_merges() -> io::Result<()> {
     trained.write(&mut bytes)?;
     let valid = String::from_utf8(bytes).unwrap();
     Model::from_json(&valid)?;
+    let mislabeled = valid.replacen("\"format_version\": 1", "\"format_version\": 2", 1);
+    assert!(Model::from_json(&mislabeled).is_err());
     for (old, new, expected) in [
         (
             "\"format_version\": 1",
-            "\"format_version\": 2",
+            "\"format_version\": 3",
             "unsupported format_version",
         ),
         ("grapheme-bpe", "other", "unsupported algorithm"),
@@ -147,6 +149,80 @@ fn independent_training_produces_identical_models_and_contiguous_ids() -> io::Re
     );
     for (id, token) in loaded.vocab.id_to_token.iter().enumerate() {
         assert_eq!(loaded.vocab.token_to_id[token] as usize, id);
+    }
+    Ok(())
+}
+
+fn serialized(model: &Model) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    model.write(&mut bytes)?;
+    Ok(String::from_utf8(bytes).unwrap())
+}
+
+#[test]
+fn v2_rejects_wrong_sizes_missing_bytes_and_reserved_collisions() -> io::Result<()> {
+    let json = serialized(&Model::train(FIXTURE)?)?;
+    for (old, new) in [
+        ("\"min_frequency\": 2", "\"min_frequency\": 0"),
+        ("\"total_vocab_size\": 285", "\"total_vocab_size\": 284"),
+        ("\"byte_ids\": [26, 27,", "\"byte_ids\": [26,"),
+        ("[26, 27, 28", "[26, 26, 28"),
+        ("[26, 27, 28", "[27, 26, 28"),
+        ("[26, 27, 28", "[25, 27, 28"),
+        ("[26, 27, 28", "[282, 27, 28"),
+        ("[26, 27, 28", "[4294967296, 27, 28"),
+        ("\"PAD\": 284", "\"PAD\": 283"),
+        ("\"EOS\": 283", "\"EOS\": 0"),
+        ("\"BOS\": 282", "\"BOS\": 281"),
+        ("\"BOS\": 282", "\"UNK\": 282"),
+        ("\"format_version\": 2", "\"format_version\": 1"),
+        ("\"pair\": [1, 3]", "\"pair\": [26, 3]"),
+        ("\"pair\": [1, 3]", "\"pair\": [1, 282]"),
+        ("\"new_id\": 18", "\"new_id\": 17"),
+    ] {
+        let modified = json.replacen(old, new, 1);
+        assert_ne!(modified, json, "missing fixture fragment {old}");
+        let error = Model::from_json(&modified)
+            .err()
+            .expect("corruption accepted");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_upgrade_and_v2_reload_preserve_native_ids_and_controls() -> io::Result<()> {
+    use crate::EncodeOptions;
+    let v1 = serialized(&Model::train_legacy(FIXTURE)?)?;
+    let legacy = Model::from_json(&v1)?;
+    assert_eq!(serialized(&legacy)?, v1);
+    assert!(legacy.reserved().is_none());
+    let options = EncodeOptions {
+        bos: true,
+        eos: true,
+    };
+    assert!(
+        legacy
+            .encoder()
+            .encode_with_options("नेपाल", options)
+            .is_err()
+    );
+    assert!(legacy.encoder().encode("Ω").is_err());
+    assert!(legacy.decode(&[26]).is_err());
+    let old = legacy.encoder().encode("नेपाल एक सुन्दर देश हो।")?;
+    let upgraded = legacy.upgrade()?;
+    assert_eq!(old, upgraded.encoder().encode("नेपाल एक सुन्दर देश हो।")?);
+    let v2 = serialized(&upgraded)?;
+    assert_eq!(serialized(&Model::train(FIXTURE)?)?, v2);
+    let text = "नेपाल\ncafe\u{301}🦊";
+    let ids = upgraded.encoder().encode_with_options(text, options)?;
+    for _ in 0..3 {
+        let loaded = Model::from_json(&v2)?;
+        assert_eq!(loaded.reserved(), upgraded.reserved());
+        assert_eq!(ids, loaded.encoder().encode_with_options(text, options)?);
+        assert_eq!(loaded.decode(&ids)?, upgraded.decode(&ids)?);
+        assert_eq!(serialized(&loaded)?, v2);
+        assert!(loaded.upgrade().is_err());
     }
     Ok(())
 }
