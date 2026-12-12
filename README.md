@@ -10,7 +10,7 @@ Take the word **नेपाल**. Neptok starts with three pieces called *graph
 ने + पा + ल  →  नेपा + ल  →  नेपाल
 ```
 
-This is how the included example learns to represent `नेपाल` with one token. During training, Neptok counts neighboring pairs and repeatedly joins the most frequent eligible pair. This process is called **Byte Pair Encoding (BPE)**. The trainer learns up to 500 merges, and a pair must appear at least twice to qualify.
+This is how the included example learns to represent `नेपाल` with one token. During training, Neptok counts neighboring pairs and repeatedly joins the most frequent eligible pair. This process is called **Byte Pair Encoding (BPE)**. By default the trainer learns up to 500 merges, and a pair must appear at least twice to qualify.
 
 When encoding new text, Neptok applies the learned rules in order. It keeps words, numbers, spaces, and punctuation separate, so a merge never crosses a word boundary. Decoding looks up each ID and joins the pieces back together.
 
@@ -51,6 +51,29 @@ cargo run --release -- evaluate my-model.json validation.txt
 The evaluation prints CSV rows. Compare `supported_records` with `records` to see how many lines the model could encode and decode correctly. It also counts unseen graphemes and measures encoding and decoding speed.
 
 To inspect what the model learned, append `--export-text inspection` to the training command. Neptok creates a new directory called `inspection` with `vocab.txt` for token IDs and their text, and `merges.txt` for the rules in the order they were learned.
+
+## Training speed and batch encoding
+
+The default trainer counts pairs once and updates only the sequences affected by each merge. It uses one worker. To speed up reading and splitting text, try four workers. Merge decisions still run in order. The reference trainer uses one worker and recounts every pair after each merge. Both commands below should produce identical files.
+
+```bash
+cargo run --release -- train train.txt fast.json --workers 4 --merges 500 --min-frequency 2 --progress
+cargo run --release -- train train.txt reference.json --backend reference
+cmp fast.json reference.json
+```
+
+Use 1 to 64 workers. The trainer holds distinct sequences and a pair index in memory, so RAM usage grows with the variety of text. In Rust, `Model::train_with_options` accepts `TrainOptions` and returns the model and `TrainingStats`.
+
+For several inputs, `model.encode_batch(&rows, 4, 0, Default::default())` uses four workers and returns IDs in input order. The third argument sets the number of chunks each worker can cache. Zero turns caching off. To reuse a cache between individual calls, keep an encoder created with `model.encoder().with_cache(4096)` and check `encoder.cache_stats()`. Each cache belongs to one encoder, evicts the oldest entry first and skips chunks longer than 256 bytes. Caching can slow down ordinary news text, so measure it on your inputs.
+
+Run `cargo bench` for a quick comparison on the included example. For a larger benchmark, place your records in `validation.txt` and run the following commands after training. The benchmark prints nanoseconds, ID counts, input bytes and Linux memory readings. The cache run measures an empty cache and a second pass over the same inputs.
+
+```bash
+cargo bench --bench performance -- compare validation . fast.json reference.json
+cargo bench --bench performance -- infer validation . fast.json 1 0
+cargo bench --bench performance -- cache validation . fast.json 1 4096
+cargo bench --bench performance -- batch validation . fast.json 4 0
+```
 
 ## Unicode and byte fallback
 
@@ -99,6 +122,13 @@ In Rust, load a model with `neptok::Model::load`. Use `model.vocab_size()` for t
 | [`src/segmenter.rs`](src/segmenter.rs) | Splits each piece into grapheme clusters such as `ने`, `पा`, and `ल`. |
 | [`src/vocabulary.rs`](src/vocabulary.rs) | Counts graphemes and assigns each one a starting ID. |
 | [`src/bpe.rs`](src/bpe.rs) | Counts neighboring pairs, learns which ones to join, and records each merge. |
+| [`src/training.rs`](src/training.rs) | Defines trainer options, progress reporting and timings. |
+| [`src/corpus.rs`](src/corpus.rs) | Reads batches of records and counts repeated chunks across workers. |
+| [`src/incremental.rs`](src/incremental.rs) | Tracks the sequences containing each pair and updates counts during training. |
+| [`src/incremental/tests.rs`](src/incremental/tests.rs) | Checks each merge against full counting on 1,000 generated corpora. |
+| [`src/cache.rs`](src/cache.rs) | Saves a limited number of previously encoded chunks. |
+| [`benches/performance.rs`](benches/performance.rs) | Measures training, encoding and decoding and checks for identical outputs. |
+| [`benches/inputs/mod.rs`](benches/inputs/mod.rs) | Provides repeatable workloads and reads Linux memory usage. |
 | [`src/encoder.rs`](src/encoder.rs) | Turns new text into IDs using the vocabulary and learned merges. |
 | [`src/decoder.rs`](src/decoder.rs) | Looks up each ID, joins the text, and reports invalid IDs. |
 | [`src/model.rs`](src/model.rs) | Runs training, saves the model, checks it when loading, and writes optional text exports. |

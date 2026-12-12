@@ -7,3 +7,7 @@ edition = "2024"
 unicode-general-category = "1.1.0"
 unicode-normalization = "0.1.26"
 unicode-segmentation = "1.14.0"
+
+[[bench]]
+name = "performance"
+harness = false

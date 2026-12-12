@@ -4,12 +4,13 @@ use crate::bpe::{MergeRule, TokenId, build_training_corpus, train_bpe};
 use crate::decoder::{decode, decode_with_policy};
 use crate::encoder::Encoder;
 use crate::vocabulary::{Vocabulary, build_vocabulary};
-use crate::{ReservedTokens, SpecialPolicy};
+use crate::{ReservedTokens, SpecialPolicy, TrainOptions, TrainerBackend, TrainingStats};
 use json::{Value, quote};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::time::Instant;
 
 const FORMAT_VERSION: u64 = 2;
 fn policies() -> [(&'static str, String); 5] {
@@ -57,28 +58,77 @@ pub struct Model {
 
 impl Model {
     pub fn train(path: &str) -> io::Result<Self> {
-        Self::train_legacy(path)?.upgrade()
+        Ok(Self::train_with_options(path, TrainOptions::default())?.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn train_legacy(path: &str) -> io::Result<Self> {
-        let mut vocab = build_vocabulary(path)?;
-        let base_vocab_size = vocab.frequencies.len();
-        // Bound the next-ID casts in the trainer before it generates any merges.
-        if base_vocab_size > u32::MAX as usize - 500 {
-            return Err(invalid("training target exceeds token ID space"));
+        let (mut model, _) = Self::train_with_options(
+            path,
+            TrainOptions {
+                backend: TrainerBackend::Reference,
+                ..Default::default()
+            },
+        )?;
+        model.reserved = None;
+        Ok(model)
+    }
+
+    pub fn train_with_options(path: &str, opts: TrainOptions) -> io::Result<(Self, TrainingStats)> {
+        crate::training::check_workers(opts.workers)?;
+        if opts.min_frequency == 0 {
+            return Err(invalid("min_frequency must be positive"));
         }
-        let mut corpus = build_training_corpus(path, &vocab)?;
-        let target_vocab_size = base_vocab_size + 500;
-        let min_frequency = 2;
-        let merges = train_bpe(&mut vocab, &mut corpus, target_vocab_size, min_frequency);
-        Ok(Self {
+        let start = Instant::now();
+        let mut stats = TrainingStats::default();
+        let (mut vocab, mut corpus) = match opts.backend {
+            TrainerBackend::Reference => {
+                if opts.workers != 1 {
+                    return Err(invalid("reference training uses one worker"));
+                }
+                let vocab = build_vocabulary(path)?;
+                stats.vocabulary = start.elapsed();
+                let stage = Instant::now();
+                let corpus = build_training_corpus(path, &vocab)?;
+                stats.corpus = stage.elapsed();
+                (vocab, corpus)
+            }
+            TrainerBackend::Optimized => crate::corpus::build(path, opts.workers, &mut stats)?,
+        };
+        let base_vocab_size = vocab.frequencies.len();
+        let target_vocab_size = base_vocab_size
+            .checked_add(opts.merges)
+            .filter(|&n| n <= u32::MAX as usize - 259)
+            .ok_or_else(|| invalid("training target exceeds token ID space"))?;
+        stats.sequences = corpus.len();
+        if let Some(report) = opts.progress {
+            report("corpus", stats.sequences);
+        }
+        let stage = Instant::now();
+        let merges = match opts.backend {
+            TrainerBackend::Reference => train_bpe(
+                &mut vocab,
+                &mut corpus,
+                target_vocab_size,
+                &opts,
+                &mut stats,
+            )?,
+            TrainerBackend::Optimized => {
+                crate::incremental::train(&mut vocab, corpus, target_vocab_size, &opts, &mut stats)?
+            }
+        };
+        stats.bpe = stage.elapsed();
+        let model = Self {
             reserved: None,
             vocab,
             base_vocab_size,
             merges,
             target_vocab_size,
-            min_frequency,
-        })
+            min_frequency: opts.min_frequency,
+        }
+        .upgrade()?;
+        stats.total = start.elapsed();
+        Ok((model, stats))
     }
 
     /// Explicit, append-only conversion. All native IDs and merge ranks survive.
@@ -111,6 +161,23 @@ impl Model {
         let mut encoder = Encoder::new(&self.vocab, &self.merges, self.base_vocab_size);
         encoder.reserved = self.reserved;
         encoder
+    }
+
+    /// Process caller-supplied rows in order. Each worker owns its own optional cache.
+    pub fn encode_batch<S: AsRef<str> + Sync>(
+        &self,
+        rows: &[S],
+        workers: usize,
+        capacity: usize,
+        options: crate::EncodeOptions,
+    ) -> io::Result<Vec<Vec<TokenId>>> {
+        let parts = crate::corpus::parallel(rows, workers, |part| {
+            let encoder = self.encoder().with_cache(capacity);
+            part.iter()
+                .map(|s| encoder.encode_with_options(s.as_ref(), options))
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        Ok(parts.into_iter().flatten().collect())
     }
 
     pub fn decode(&self, ids: &[TokenId]) -> io::Result<String> {

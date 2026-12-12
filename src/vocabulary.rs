@@ -40,11 +40,15 @@ pub fn build_vocabulary(path: &str) -> io::Result<Vocabulary> {
 
         for chunk in &chunks {
             for grapheme in segment(chunk) {
-                *frequencies.entry(grapheme.to_string()).or_insert(0) += 1;
+                crate::training::add(frequencies.entry(grapheme.to_string()).or_default(), 1)?;
             }
         }
     }
 
+    from_frequencies(frequencies)
+}
+
+pub(crate) fn from_frequencies(frequencies: BTreeMap<String, u64>) -> io::Result<Vocabulary> {
     // Construct vocabulary mappings
     let mut token_to_id = HashMap::new();
     let mut id_to_token = Vec::new();

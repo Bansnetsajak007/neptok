@@ -144,6 +144,7 @@ fn targeted_unicode_and_whitespace_round_trips() -> io::Result<()> {
 fn nfc_property_10000_cases_seed_0x4e4550544f4b0001() -> io::Result<()> {
     let model = Model::train(FIXTURE)?;
     let enc = model.encoder();
+    let cached = model.encoder().with_cache(64);
     let mut state = 0x4e45_5054_4f4b_0001u64;
     let mut next = || {
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -183,6 +184,12 @@ fn nfc_property_10000_cases_seed_0x4e4550544f4b0001() -> io::Result<()> {
             }
         }
         let ids = enc.encode(&text)?;
+        assert_eq!(
+            ids,
+            enc.encode_reference(&text, EncodeOptions::default())?,
+            "uncached case {case}"
+        );
+        assert_eq!(ids, cached.encode(&text)?, "cached case {case}");
         assert_eq!(
             model.decode(&ids)?,
             text.nfc().collect::<String>(),

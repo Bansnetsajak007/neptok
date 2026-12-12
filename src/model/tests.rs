@@ -226,3 +226,94 @@ fn legacy_upgrade_and_v2_reload_preserve_native_ids_and_controls() -> io::Result
     }
     Ok(())
 }
+
+#[test]
+fn deterministic_parallel_training_and_batch_errors() -> io::Result<()> {
+    use crate::EncodeOptions;
+    let data = std::env::temp_dir().join(format!("neptok-workers-{}", std::process::id()));
+    let lines = "a b aaa aaaa abab आमा नेपाल। 123 क़\nक्‍षिँ👩‍💻  ababababa\n".repeat(4200);
+    fs::write(&data, lines)?;
+    let path = data.to_str().unwrap();
+    let reference = Model::train_legacy(path)?;
+    let rows = ["a", "b", "Ж"];
+    assert!(
+        reference
+            .encode_batch(&rows, 2, 32, EncodeOptions::default())
+            .is_err()
+    );
+    let expected = reference.upgrade()?;
+    let options = EncodeOptions {
+        bos: true,
+        eos: true,
+    };
+    let rows: Vec<_> = (0..321).map(|i| format!("नेपाल {i}🦊\n")).collect();
+    let ids = rows
+        .iter()
+        .map(|s| expected.encoder().encode_reference(s, options))
+        .collect::<io::Result<Vec<_>>>()?;
+    for workers in [1, 2, 4, 8] {
+        let (actual, _) = Model::train_with_options(
+            path,
+            TrainOptions {
+                workers,
+                backend: TrainerBackend::Optimized,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(serialized(&expected)?, serialized(&actual)?);
+        assert_eq!(ids, actual.encode_batch(&rows, workers, 0, options)?);
+        assert_eq!(ids, actual.encode_batch(&rows, workers, 8, options)?);
+    }
+    for workers in [0, 65] {
+        assert!(expected.encode_batch(&rows, workers, 0, options).is_err());
+        assert!(
+            Model::train_with_options(
+                path,
+                TrainOptions {
+                    workers,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    fs::remove_file(data)
+}
+
+#[test]
+fn cache_is_bounded_model_local_and_control_free() -> io::Result<()> {
+    use crate::EncodeOptions;
+    let model = Model::train(FIXTURE)?;
+    let enc = model.encoder().with_cache(2);
+    let plain = enc.encode("नेपाल")?;
+    let controls = EncodeOptions {
+        bos: true,
+        eos: true,
+    };
+    let marked = enc.encode_with_options("नेपाल", controls)?;
+    assert_eq!(plain, marked[1..marked.len() - 1]);
+    assert_eq!(enc.cache_stats().hits, 1);
+    enc.encode("a")?;
+    enc.encode("b")?;
+    enc.encode("नेपाल")?;
+    assert_eq!(enc.cache_stats().misses, 4);
+    assert_eq!(enc.cache_stats().entries, 2);
+    let long = "a".repeat(257);
+    enc.encode(&long)?;
+    enc.encode(&long)?;
+    assert_eq!(enc.cache_stats().hits, 1);
+    let off = model.encoder().with_cache(0);
+    assert_eq!(off.encode("नेपाल")?, plain);
+    assert_eq!(off.cache_stats().entries, 0);
+    let (other, _) = Model::train_with_options(
+        FIXTURE,
+        TrainOptions {
+            merges: 0,
+            ..Default::default()
+        },
+    )?;
+    let other = other.encoder().with_cache(2);
+    assert_ne!(other.encode("नेपाल")?, plain);
+    assert_eq!(other.cache_stats().hits, 0);
+    Ok(())
+}

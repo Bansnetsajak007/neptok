@@ -102,7 +102,13 @@ fn trained_fixture_round_trips_normalized_text_deterministically() -> io::Result
     let mut vocab = build_vocabulary(path)?;
     let base_size = vocab.id_to_token.len();
     let mut corpus = build_training_corpus(path, &vocab)?;
-    let rules = train_bpe(&mut vocab, &mut corpus, base_size + 500, 2);
+    let rules = train_bpe(
+        &mut vocab,
+        &mut corpus,
+        base_size + 500,
+        &Default::default(),
+        &mut Default::default(),
+    )?;
     let encoder = Encoder::new(&vocab, &rules, base_size);
     let input = "नेपाल  एक सुन्दर देश हो। cafe\u{301}";
     let ids = encoder.encode(input)?;
@@ -110,5 +116,30 @@ fn trained_fixture_round_trips_normalized_text_deterministically() -> io::Result
     assert!(ids[0] as usize >= base_size);
     assert_eq!(encoder.encode(input)?, ids);
     assert_eq!(decode(&ids, &vocab)?, "नेपाल  एक सुन्दर देश हो। café");
+    Ok(())
+}
+
+#[test]
+fn long_rank_queue_discards_stale_neighbors_and_keeps_leftmost_ties() -> io::Result<()> {
+    let vocab = vocabulary(&["a", "b", "c", "bc", "ab", "aa", "aaaa", "abc"]);
+    let rules: Vec<_> = [(1, 2), (0, 1), (0, 0), (5, 5), (0, 3)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, pair)| MergeRule {
+            pair,
+            new_id: 3 + i as u32,
+            frequency: 2,
+        })
+        .collect();
+    let enc = Encoder::new(&vocab, &rules, 3);
+    for length in [63, 64, 65, 129, 1025, 4097] {
+        for seed in ["a", "abc", "aabca", "aaabcab", "bca"] {
+            let text = seed.repeat(length);
+            assert_eq!(
+                enc.encode(&text)?,
+                enc.encode_reference(&text, Default::default())?
+            );
+        }
+    }
     Ok(())
 }

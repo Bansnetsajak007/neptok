@@ -66,3 +66,27 @@ pub fn pre_tokenize(text: &str) -> Vec<String> {
 
     chunks
 }
+
+/// Borrow the chunk and its already segmented graphemes until the visitor returns.
+pub(crate) fn visit_chunks<'a>(
+    text: &'a str,
+    mut visit: impl FnMut(&'a str, &[&'a str]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut start = 0;
+    let mut previous = None;
+    let mut parts = Vec::new();
+    for (i, grapheme) in text.grapheme_indices(true) {
+        let kind = classify(grapheme);
+        if i != 0 && (previous != Some(kind) || kind == TokenType::Symbol) {
+            visit(&text[start..i], &parts)?;
+            start = i;
+            parts.clear();
+        }
+        parts.push(grapheme);
+        previous = Some(kind);
+    }
+    if !parts.is_empty() {
+        visit(&text[start..], &parts)?;
+    }
+    Ok(())
+}

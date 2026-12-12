@@ -1,14 +1,20 @@
-use neptok::{EncodeOptions, Model, SpecialPolicy, TokenId, evaluation};
+use neptok::{
+    EncodeOptions, Model, SpecialPolicy, TokenId, TrainOptions, TrainerBackend, evaluation,
+};
 use std::io::{self, Write};
 use std::path::Path;
 
 const USAGE: &str = "Usage:
-  neptok train <corpus> <model> [--export-text <new-directory>]
+  neptok train <corpus> <model> [--backend reference|optimized] [--workers N] [--merges N] [--min-frequency N] [--progress] [--export-text <new-directory>]
   neptok upgrade <v1-model> <new-model>
   neptok info <model>
   neptok encode <model> [--bos] [--eos] [--] <text> [<text> ...]
   neptok decode <model> [--skip-special | --preserve-special] [<id> ...]
   neptok evaluate <model> <records>";
+
+fn usage() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, USAGE)
+}
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,11 +41,32 @@ fn main() -> io::Result<()> {
             }
         }
         [cmd, corpus, model, options @ ..] if cmd == "train" => {
-            let export = match options {
-                [] => None,
-                [flag, dir] if flag == "--export-text" => Some(Path::new(dir)),
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
-            };
+            let mut config = TrainOptions::default();
+            let mut export = None;
+            let mut flags = options.iter();
+            while let Some(flag) = flags.next() {
+                if flag == "--progress" {
+                    config.progress = Some(|stage, n| eprintln!("{stage} {n}"));
+                    continue;
+                }
+                let value = flags.next().ok_or_else(usage)?;
+                match flag.as_str() {
+                    "--backend" => {
+                        config.backend = match value.as_str() {
+                            "reference" => TrainerBackend::Reference,
+                            "optimized" => TrainerBackend::Optimized,
+                            _ => return Err(usage()),
+                        }
+                    }
+                    "--workers" => config.workers = value.parse().map_err(|_| usage())?,
+                    "--merges" => config.merges = value.parse().map_err(|_| usage())?,
+                    "--min-frequency" => {
+                        config.min_frequency = value.parse().map_err(|_| usage())?
+                    }
+                    "--export-text" => export = Some(Path::new(value)),
+                    _ => return Err(usage()),
+                }
+            }
             let input = std::fs::canonicalize(corpus)?;
             if std::fs::canonicalize(model).is_ok_and(|p| p == input) {
                 return Err(io::Error::new(
@@ -47,7 +74,11 @@ fn main() -> io::Result<()> {
                     "model path is the training corpus",
                 ));
             }
-            let trained = Model::train(corpus)?;
+            let (trained, stats) = Model::train_with_options(corpus, config)?;
+            eprintln!(
+                "{} merges in {:?}, total training {:?}",
+                stats.merges, stats.bpe, stats.total
+            );
             trained.save(Path::new(model))?;
             println!("Saved model to {model}");
             if let Some(dir) = export {
