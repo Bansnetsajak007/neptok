@@ -108,17 +108,41 @@ impl Model {
 
     /// Train from UTF-8 lines. The reference backend accepts one worker. Times exclude saving.
     pub fn train_with_options(path: &str, opts: TrainOptions) -> io::Result<(Self, TrainingStats)> {
+        Self::train_selected(path, opts, Default::default())
+    }
+    /// Total vocabulary takes precedence over TrainOptions::merges and includes 259 reserved IDs.
+    pub fn train_selected(
+        path: &str,
+        opts: TrainOptions,
+        selection: crate::Selection,
+    ) -> io::Result<(Self, TrainingStats)> {
         crate::training::check_workers(opts.workers)?;
+        if selection.min_grapheme_frequency == 0
+            || selection.max_record_bytes == Some(0)
+            || selection.max_input_bytes == Some(0)
+        {
+            return Err(invalid("frequency and byte limits must be positive"));
+        }
+        if let Some(limit) = selection.max_input_bytes
+            && fs::metadata(path)?.len() > limit
+        {
+            return Err(invalid("training file exceeds byte limit"));
+        }
+        if opts.backend == TrainerBackend::Reference && opts.workers != 1 {
+            return Err(invalid("reference training uses one worker"));
+        }
         if opts.min_frequency == 0 {
             return Err(invalid("min_frequency must be positive"));
         }
         let start = Instant::now();
         let mut stats = TrainingStats::default();
         let (mut vocab, mut corpus) = match opts.backend {
-            TrainerBackend::Reference => {
-                if opts.workers != 1 {
-                    return Err(invalid("reference training uses one worker"));
-                }
+            TrainerBackend::Reference
+                if !selection.jsonl
+                    && selection.max_record_bytes.is_none()
+                    && selection.min_grapheme_frequency == 1
+                    && selection.max_base_graphemes.is_none() =>
+            {
                 let vocab = build_vocabulary(path)?;
                 stats.vocabulary = start.elapsed();
                 let stage = Instant::now();
@@ -126,13 +150,23 @@ impl Model {
                 stats.corpus = stage.elapsed();
                 (vocab, corpus)
             }
-            TrainerBackend::Optimized => crate::corpus::build(path, opts.workers, &mut stats)?,
+            _ => crate::corpus::build(path, opts.workers, selection, &mut stats)?,
         };
         let base_vocab_size = vocab.frequencies.len();
-        let target_vocab_size = base_vocab_size
-            .checked_add(opts.merges)
-            .filter(|&n| n <= u32::MAX as usize - 259)
-            .ok_or_else(|| invalid("training target exceeds token ID space"))?;
+        let target_vocab_size = match selection.vocab_size {
+            Some(total) => total
+                .checked_sub(259)
+                .filter(|n| *n >= base_vocab_size)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "vocab_size {total} cannot fit {base_vocab_size} base and 259 reserved IDs"
+                    ))
+                })
+                .map(Some)?,
+            None => base_vocab_size.checked_add(opts.merges),
+        }
+        .filter(|&n| n <= u32::MAX as usize - 259)
+        .ok_or_else(|| invalid("training target exceeds token ID space"))?;
         stats.sequences = corpus.len();
         if let Some(report) = opts.progress {
             report("corpus", stats.sequences);

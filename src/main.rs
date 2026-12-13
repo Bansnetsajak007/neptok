@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 const USAGE: &str = "Usage:
-  neptok train <corpus> <model> [--backend reference|optimized] [--workers N] [--merges N] [--min-frequency N] [--progress] [--export-text <new-directory>]
+  neptok train <corpus> <model> [--backend reference|optimized] [--workers N] [--merges N | --vocab-size N] [--min-grapheme-frequency N] [--max-base-graphemes N] [--jsonl] [--max-record-bytes N] [--max-input-bytes N] [--min-frequency N] [--progress] [--export-text <new-directory>]
   neptok upgrade <v1-model> <new-model>
   neptok info <model>
   neptok encode <model> [--bos] [--eos] [--] <text> [<text> ...]
@@ -95,9 +95,15 @@ fn main() -> io::Result<()> {
         }
         [cmd, corpus, model, options @ ..] if cmd == "train" => {
             let mut config = TrainOptions::default();
+            let mut selection = neptok::Selection::default();
+            let mut explicit = false;
             let mut export = None;
             let mut flags = options.iter();
             while let Some(flag) = flags.next() {
+                if flag == "--jsonl" {
+                    selection.jsonl = true;
+                    continue;
+                }
                 if flag == "--progress" {
                     config.progress = Some(|stage, n| eprintln!("{stage} {n}"));
                     continue;
@@ -112,7 +118,25 @@ fn main() -> io::Result<()> {
                         }
                     }
                     "--workers" => config.workers = value.parse().map_err(|_| usage())?,
-                    "--merges" => config.merges = value.parse().map_err(|_| usage())?,
+                    "--merges" => {
+                        explicit = true;
+                        config.merges = value.parse().map_err(|_| usage())?;
+                    }
+                    "--vocab-size" => {
+                        selection.vocab_size = Some(value.parse().map_err(|_| usage())?)
+                    }
+                    "--min-grapheme-frequency" => {
+                        selection.min_grapheme_frequency = value.parse().map_err(|_| usage())?
+                    }
+                    "--max-base-graphemes" => {
+                        selection.max_base_graphemes = Some(value.parse().map_err(|_| usage())?)
+                    }
+                    "--max-record-bytes" => {
+                        selection.max_record_bytes = Some(value.parse().map_err(|_| usage())?)
+                    }
+                    "--max-input-bytes" => {
+                        selection.max_input_bytes = Some(value.parse().map_err(|_| usage())?)
+                    }
                     "--min-frequency" => {
                         config.min_frequency = value.parse().map_err(|_| usage())?
                     }
@@ -127,7 +151,23 @@ fn main() -> io::Result<()> {
                     "model path is the training corpus",
                 ));
             }
-            let (trained, stats) = Model::train_with_options(corpus, config)?;
+            if explicit && selection.vocab_size.is_some() {
+                return Err(usage());
+            }
+            let (trained, stats) = Model::train_selected(corpus, config, selection)?;
+            let requested = selection
+                .vocab_size
+                .unwrap_or_else(|| trained.base_vocab_size() + 259 + config.merges);
+            eprintln!(
+                "requested {requested} actual {} base {} stop {} stats {stats:?}",
+                trained.vocab_size(),
+                trained.base_vocab_size(),
+                if requested == trained.vocab_size() {
+                    "budget"
+                } else {
+                    "no eligible pair"
+                }
+            );
             eprintln!(
                 "{} merges in {:?}, total training {:?}",
                 stats.merges, stats.bpe, stats.total

@@ -39,6 +39,14 @@ fn pack(rows: Vec<Vec<u32>>) -> (Vec<u8>, Vec<u8>) {
     (values, offsets)
 }
 
+type SelectionArgs = (
+    Option<usize>,
+    u64,
+    Option<usize>,
+    bool,
+    Option<usize>,
+    Option<u64>,
+);
 type Info = (
     usize,
     usize,
@@ -64,12 +72,13 @@ impl Native {
     fn train(
         py: Python<'_>,
         path: String,
-        merges: usize,
-        min_frequency: u64,
+        budget: (usize, u64),
         workers: usize,
         backend: &str,
         capacity: usize,
+        selection: SelectionArgs,
     ) -> PyResult<Self> {
+        let (merges, min_frequency) = budget;
         let backend = match backend {
             "reference" => TrainerBackend::Reference,
             "optimized" => TrainerBackend::Optimized,
@@ -86,8 +95,24 @@ impl Native {
             min_frequency,
             progress: None,
         };
+        let (
+            vocab_size,
+            min_grapheme_frequency,
+            max_base_graphemes,
+            jsonl,
+            max_record_bytes,
+            max_input_bytes,
+        ) = selection;
+        let policy = neptok::Selection {
+            vocab_size,
+            min_grapheme_frequency,
+            max_base_graphemes,
+            jsonl,
+            max_record_bytes,
+            max_input_bytes,
+        };
         let (model, stats) = py
-            .detach(|| Model::train_with_options(&path, options))
+            .detach(|| Model::train_selected(&path, options, policy))
             .map_err(error)?;
         Ok(Self {
             model: model.with_cache(capacity),

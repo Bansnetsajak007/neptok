@@ -87,3 +87,27 @@ pub(crate) fn add(total: &mut u64, weight: u64) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frequency overflow"))?;
     Ok(())
 }
+
+/// Additional selection and resource policies. A total size replaces the merge budget.
+#[derive(Clone, Copy, Debug)]
+pub struct Selection {
+    pub vocab_size: Option<usize>,
+    pub min_grapheme_frequency: u64,
+    pub max_base_graphemes: Option<usize>,
+    /// Read one JSON object with a string "text" per line.
+    pub jsonl: bool,
+    pub max_record_bytes: Option<usize>,
+    pub max_input_bytes: Option<u64>,
+}
+impl Default for Selection {
+    fn default() -> Self {
+        Self {
+            vocab_size: None,
+            min_grapheme_frequency: 1,
+            max_base_graphemes: None,
+            jsonl: false,
+            max_record_bytes: None,
+            max_input_bytes: None,
+        }
+    }
+}

@@ -57,16 +57,32 @@ class Tokenizer:
         return cls(Native.load(os.fspath(path), _count(cache_capacity)))
 
     @classmethod
-    def train(cls, path: Path, merges: int = 500, min_frequency: int = 2,
+    def train(cls, path: Path, merges: int | None = None, min_frequency: int = 2,
               workers: int = 1, backend: str = "optimized", *,
-              cache_capacity: int = 0) -> Tokenizer:
-        return cls(Native.train(os.fspath(path), _count(merges), _count(min_frequency),
-                                _count(workers), backend, _count(cache_capacity)))
+              cache_capacity: int = 0, vocab_size: int | None = None,
+              min_grapheme_frequency: int = 1, max_base_graphemes: int | None = None,
+              jsonl: bool = False, max_record_bytes: int | None = None,
+              max_input_bytes: int | None = None) -> Tokenizer:
+        if merges is not None and vocab_size is not None:
+            raise ValueError("choose merges or vocab_size")
+        for n in (vocab_size, min_grapheme_frequency, max_base_graphemes, max_record_bytes, max_input_bytes):
+            if n is not None:
+                _count(n)
+        budget = 500 if merges is None else _count(merges)
+        policy = (vocab_size, min_grapheme_frequency, max_base_graphemes, jsonl,
+                  max_record_bytes, max_input_bytes)
+        result = cls(Native.train(os.fspath(path), (budget, _count(min_frequency)),
+                                  _count(workers), backend, _count(cache_capacity), policy))
+        result._requested = vocab_size if vocab_size is not None else result.base_vocab_size + budget + 259
+        return result
 
     @property
     def training_stats(self) -> dict[str, float | int] | None:
         stats = self._native.training_stats()
-        return json.loads(stats) if stats else None
+        if not stats:
+            return None
+        return dict(json.loads(stats), requested_vocab_size=self._requested, actual_vocab_size=self.vocab_size,
+                    early_stop=self.vocab_size < self._requested)
 
     @property
     def cache_stats(self) -> dict[str, int]:

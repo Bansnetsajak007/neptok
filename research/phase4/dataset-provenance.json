@@ -1,0 +1,59 @@
+{
+  "repository": "brograrnmer/nepali-fineweb2-pretraining-90k",
+  "url": "https://huggingface.co/datasets/brograrnmer/nepali-fineweb2-pretraining-90k",
+  "revision": "98c80bdd19490973da8fb82b6a31409a8e355ef3",
+  "config": "default",
+  "split": "train",
+  "schema": {
+    "id": "string",
+    "text": "string"
+  },
+  "file": "Training_data.jsonl",
+  "download": "hf download brograrnmer/nepali-fineweb2-pretraining-90k --type dataset --revision 98c80bdd19490973da8fb82b6a31409a8e355ef3 --local-dir target/p4/raw Training_data.jsonl README.md",
+  "source": "FineWeb2 npi_Deva via Common Crawl. ODC-By 1.0 plus Common Crawl terms. See pinned card.",
+  "license": "odc-by",
+  "sha256": "0161035d3dc1cf3d78f86a1cd201530213a98f666e5da01799f81a9d679fa55f",
+  "raw_bytes": 536813777,
+  "documents": 89644,
+  "text_bytes": 529779208,
+  "curation": "Two ordered shards. Nepali and script filtering, language score >=0.65, minimum 20 words, estimated Devanagari letter share >=55%, NFC, whitespace and residual markup cleaning, contact masking, damaged and repetitive text filtering and whitespace-normalized exact deduplication per dataset card.",
+  "phase4": "No additional filtering. Whole unchanged JSONL records. SHA256 group buckets neptok4: 90/5/5, nested sample4: 8/40/100. PYTHONHASHSEED=0 target/p4/env/bin/python research/phase4/prepare.py",
+  "manifest": "c6ddf6e61963b5b0497d5e4046204c54f74fe9e5834c38079d1a1bd835150243",
+  "splits": {
+    "train": {
+      "sha": "bdab143791cbd3b5d2e7a9879f6b01d1faa6e282fd78cb5b97131be151c904fb",
+      "docs": 80679,
+      "bytes": 476828568,
+      "unique": 17586,
+      "total": 112839986
+    },
+    "small": {
+      "sha": "5bb101f08645c4792b3682a15f152b73046e5d532186126c4ee4fb1db1987980",
+      "docs": 32141,
+      "bytes": 189306507,
+      "unique": 11495,
+      "total": 44809638
+    },
+    "pilot": {
+      "sha": "b234e76276d5d3aafd273973211bdf70dce235d941dd6821738153a3e1c11477",
+      "docs": 6487,
+      "bytes": 38861664,
+      "unique": 6219,
+      "total": 9203591
+    },
+    "validation": {
+      "sha": "0ddb87281e86a68287ab61411324bae5613b53a97ca934df6968a99bea4ffe83",
+      "docs": 4494,
+      "bytes": 26103123,
+      "unique": 5551,
+      "total": 6173823
+    },
+    "test": {
+      "sha": "bf0d991e1059540d0cc2c4588e4c6a9f4d050c864d62f369832e74df370d63b8",
+      "docs": 4471,
+      "bytes": 26847517,
+      "unique": 5504,
+      "total": 6357155
+    }
+  }
+}

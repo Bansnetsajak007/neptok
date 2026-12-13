@@ -317,3 +317,77 @@ fn cache_is_bounded_model_local_and_control_free() -> io::Result<()> {
     assert_eq!(other.cache_stats().hits, 0);
     Ok(())
 }
+
+#[test]
+fn pruning_1000_budget_cases() -> io::Result<()> {
+    use crate::{Selection, bpe, corpus};
+    use std::collections::{BTreeMap, HashMap};
+    let path = std::env::temp_dir().join(format!("prune-{}", std::process::id()));
+    let file = path.to_str().unwrap();
+    let mut state = 0x4e5034_u64;
+    let mut random = |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 32) % n
+    };
+    for _ in 0..1000 {
+        let rows: Vec<String> = (0..1 + random(10))
+            .map(|_| {
+                (0..1 + random(18))
+                    .map(|_| (b'a' + random(7) as u8) as char)
+                    .collect()
+            })
+            .collect();
+        fs::write(&path, rows.join("\n"))?;
+        let cap = random(8) as usize;
+        let floor = 1 + random(6);
+        let total = 259 + cap + random(12) as usize;
+        let policy = Selection {
+            min_grapheme_frequency: floor,
+            max_base_graphemes: Some(cap),
+            vocab_size: Some(total),
+            ..Default::default()
+        };
+        let mut counts = BTreeMap::new();
+        for c in rows.iter().flat_map(|s| s.chars()) {
+            *counts.entry(c.to_string()).or_insert(0u64) += 1
+        }
+        let mut ranked: Vec<_> = counts.into_iter().filter(|(_, v)| *v >= floor).collect();
+        ranked.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let expected: BTreeMap<_, _> = ranked.into_iter().take(cap).collect();
+        let (base, seq) = corpus::build(file, 1, policy, &mut Default::default())?;
+        assert_eq!(base.frequencies, expected);
+        let mut independent = HashMap::new();
+        for row in &rows {
+            for run in row
+                .split(|c: char| !expected.contains_key(&c.to_string()))
+                .filter(|s| !s.is_empty())
+            {
+                let ids: Vec<_> = run
+                    .chars()
+                    .map(|c| expected.keys().position(|k| *k == c.to_string()).unwrap() as u32)
+                    .collect();
+                *independent.entry(ids).or_insert(0u64) += 1;
+            }
+        }
+        assert_eq!(seq, independent);
+        assert_eq!(bpe::count_pairs(&seq)?, bpe::count_pairs(&independent)?);
+        let mut opts = TrainOptions {
+            min_frequency: 1 + random(4),
+            ..Default::default()
+        };
+        let (fast, _) = Model::train_selected(file, opts, policy)?;
+        opts.backend = TrainerBackend::Reference;
+        let (slow, _) = Model::train_selected(file, opts, policy)?;
+        assert_eq!(serialized(&slow)?, serialized(&fast)?);
+        assert!(fast.vocab_size() <= total);
+        for row in rows {
+            let ids = fast.encode(&row)?;
+            assert_eq!(
+                ids,
+                slow.encoder().encode_reference(&row, Default::default())?
+            );
+            assert_eq!(fast.decode(&ids)?, row);
+        }
+    }
+    fs::remove_file(path)
+}

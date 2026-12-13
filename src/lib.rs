@@ -30,7 +30,7 @@ mod reserved;
 mod segmenter;
 mod training;
 mod vocabulary;
-pub use training::{TrainOptions, TrainerBackend, TrainingStats};
+pub use training::{Selection, TrainOptions, TrainerBackend, TrainingStats};
 
 pub use bpe::TokenId;
 pub use decoder::SpecialPolicy;
